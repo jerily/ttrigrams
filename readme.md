@@ -13,7 +13,7 @@ Trigram substring search and typo suggestions for C and Tcl.
 ## Tcl
 
 ```tcl
-package require ttrigrams 0.2.0
+package require ttrigrams 0.3.0
 set index [::ttrigrams::create descriptions {{web server} {encryption toolkit}}]
 $index search encrytion
 # {document 1 distance 1 shared_trigrams 5 query_trigrams 7}
@@ -58,7 +58,7 @@ Shared modules use Tcl stubs without linking the Tcl runtime. Set
 `BUILD_SHARED_LIBS=OFF` builds a wrapper for embedding; `TTRIGRAMS_BUILD_TCL=OFF`
 builds only the static C library. Static embedding tests also need `TCL_LIBRARY`.
 
-Use `find_package(ttrigrams 0.1 CONFIG REQUIRED)`, link `ttrigrams::core`, and
+Use `find_package(ttrigrams 0.3 CONFIG REQUIRED)`, link `ttrigrams::core`, and
 include `ttrigrams.h`. `ttrigrams_create` copies input texts; `ttrigrams_search`
 visits matches; `ttrigrams_destroy` releases the index. Creation returns NULL
 on invalid input/allocation failure; search returns -1, or propagates a nonzero
