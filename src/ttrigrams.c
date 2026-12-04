@@ -1,12 +1,13 @@
-#include "ttrigrams.h"
+#include "ttrigramsInt.h"
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { uint32_t gram; size_t document; } posting;
-typedef struct { char *text; size_t length; } document;
+typedef struct { uint64_t gram; size_t document; } posting;
+typedef struct { void *data; size_t length; } document;
 struct ttrigrams {
+    ttrigrams_unit unit;
     document *documents;
     size_t count;
     posting *postings;
@@ -22,7 +23,7 @@ static size_t bounded_length(const char *text, size_t limit) {
 }
 
 static int compare_grams(const void *a, const void *b) {
-    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return (x > y) - (x < y);
 }
 
@@ -32,12 +33,20 @@ static int compare_postings(const void *a, const void *b) {
     return (x->document > y->document) - (x->document < y->document);
 }
 
-static size_t unique_grams(const char *text, size_t length, uint32_t *grams) {
+enum { BYTE_BITS = 8, CODEPOINT_BITS = 21 };
+
+static uint32_t unit_at(ttrigrams_unit unit, const void *text, size_t i) {
+    if (unit == TTRIGRAMS_BYTE) { return ((const unsigned char *)text)[i]; }
+    return (uint32_t)((const int *)text)[i];
+}
+
+static size_t unique_grams(ttrigrams_unit unit, const void *text, size_t length, uint64_t *grams) {
     if (length < 3) { return 0; }
-    const unsigned char *bytes = (const unsigned char *)text;
+    unsigned bits = unit == TTRIGRAMS_BYTE ? BYTE_BITS : CODEPOINT_BITS;
     size_t count = length - 2;
     for (size_t i = 0; i < count; ++i) {
-        grams[i] = ((uint32_t)bytes[i] << 16) | ((uint32_t)bytes[i + 1] << 8) | bytes[i + 2];
+        uint64_t first = unit_at(unit, text, i), second = unit_at(unit, text, i + 1);
+        grams[i] = (first << (2 * bits)) | (second << bits) | unit_at(unit, text, i + 2);
     }
     qsort(grams, count, sizeof(*grams), compare_grams);
     size_t unique = 1;
@@ -49,37 +58,52 @@ static size_t unique_grams(const char *text, size_t length, uint32_t *grams) {
 
 void ttrigrams_destroy(ttrigrams *index) {
     if (!index) { return; }
-    for (size_t i = 0; i < index->count; ++i) { free(index->documents[i].text); }
+    for (size_t i = 0; i < index->count; ++i) { free(index->documents[i].data); }
     free(index->documents);
     free(index->postings);
     free(index);
 }
 
-ttrigrams *ttrigrams_create(const char *const *texts, size_t count) {
-    if ((!texts && count) || count > SIZE_MAX / sizeof(document)) { return NULL; }
+static ttrigrams *new_index(ttrigrams_unit unit, size_t count) {
+    if (count > SIZE_MAX / sizeof(document)) { return NULL; }
     ttrigrams *index = calloc(1, sizeof(*index));
     if (!index) { return NULL; }
     index->documents = count ? calloc(count, sizeof(document)) : NULL;
-    if (count && !index->documents) { ttrigrams_destroy(index); return NULL; }
+    if (count && !index->documents) { free(index); return NULL; }
+    index->unit = unit;
     index->count = count;
+    return index;
+}
+
+static size_t unit_size(ttrigrams_unit unit) {
+    return unit == TTRIGRAMS_BYTE ? 1 : sizeof(int);
+}
+
+ttrigrams *ttrigrams_build(ttrigrams_unit unit, const ttrigrams_text *texts, size_t count) {
+    if (!texts && count) { return NULL; }
+    ttrigrams *index = new_index(unit, count);
+    if (!index) { return NULL; }
     size_t capacity = 0;
     for (size_t i = 0; i < count; ++i) {
-        size_t length = bounded_length(texts[i], TTRIGRAMS_MAX_TEXT_LENGTH);
-        if (length == SIZE_MAX || (length >= 3 && capacity > SIZE_MAX / sizeof(posting) - (length - 2))) {
+        size_t length = texts[i].length;
+        if (length > TTRIGRAMS_MAX_TEXT_LENGTH ||
+            (length >= 3 && capacity > SIZE_MAX / sizeof(posting) - (length - 2))) {
             ttrigrams_destroy(index);
             return NULL;
         }
-        index->documents[i].length = length;
-        index->documents[i].text = malloc(length + 1);
-        if (!index->documents[i].text) { ttrigrams_destroy(index); return NULL; }
-        memcpy(index->documents[i].text, texts[i], length + 1);
+        document *doc = &index->documents[i];
+        doc->length = length;
+        doc->data = calloc(length + 1, unit_size(unit));
+        if (!doc->data) { ttrigrams_destroy(index); return NULL; }
+        if (length) { memcpy(doc->data, texts[i].data, length * unit_size(unit)); }
         if (length >= 3) { capacity += length - 2; }
     }
     index->postings = capacity ? malloc(capacity * sizeof(posting)) : NULL;
     if (capacity && !index->postings) { ttrigrams_destroy(index); return NULL; }
-    uint32_t grams[TTRIGRAMS_MAX_TEXT_LENGTH];
+    uint64_t grams[TTRIGRAMS_MAX_TEXT_LENGTH];
     for (size_t i = 0; i < count; ++i) {
-        size_t total = unique_grams(index->documents[i].text, index->documents[i].length, grams);
+        const document *doc = &index->documents[i];
+        size_t total = unique_grams(unit, doc->data, doc->length, grams);
         for (size_t j = 0; j < total; ++j) {
             index->postings[index->posting_count++] = (posting){grams[j], i};
         }
@@ -90,7 +114,21 @@ ttrigrams *ttrigrams_create(const char *const *texts, size_t count) {
     return index;
 }
 
-static size_t first_posting(const ttrigrams *index, uint32_t gram) {
+ttrigrams *ttrigrams_create(const char *const *texts, size_t count) {
+    if ((!texts && count) || count > SIZE_MAX / sizeof(ttrigrams_text)) { return NULL; }
+    ttrigrams_text *views = count ? malloc(count * sizeof(*views)) : NULL;
+    if (count && !views) { return NULL; }
+    for (size_t i = 0; i < count; ++i) {
+        size_t length = bounded_length(texts[i], TTRIGRAMS_MAX_TEXT_LENGTH);
+        if (length == SIZE_MAX) { free(views); return NULL; }
+        views[i] = (ttrigrams_text){texts[i], length};
+    }
+    ttrigrams *index = ttrigrams_build(TTRIGRAMS_BYTE, views, count);
+    free(views);
+    return index;
+}
+
+static size_t first_posting(const ttrigrams *index, uint64_t gram) {
     size_t low = 0, high = index->posting_count;
     while (low < high) {
         size_t middle = low + (high - low) / 2;
@@ -100,122 +138,195 @@ static size_t first_posting(const ttrigrams *index, uint32_t gram) {
     return low;
 }
 
-static const unsigned char snapshot_header[8] = {'T', 'T', 'R', 'I', 'G', 0, 1, 0};
+static const unsigned char snapshot_magic[] = {'T', 'T', 'R', 'I', 'G', 0};
+enum { BYTE_FORMAT = 1, CODEPOINT_FORMAT = 2, HEADER_SIZE = 16,
+       BYTE_GRAM_SIZE = 3, CODEPOINT_GRAM_SIZE = 8, U32_SIZE = 4 };
 
-static void write_u32(unsigned char *out, uint32_t value) {
-    for (int i = 3; i >= 0; --i) { out[i] = (unsigned char)value; value >>= 8; }
+static void write_be(unsigned char *out, size_t width, uint64_t value) {
+    while (width) { out[--width] = (unsigned char)value; value >>= 8; }
 }
 
-static uint32_t read_u32(const unsigned char *in) {
-    return ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) | ((uint32_t)in[2] << 8) | in[3];
+static uint64_t read_be(const unsigned char *in, size_t width) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < width; ++i) { value = (value << 8) | in[i]; }
+    return value;
 }
 
 size_t ttrigrams_count(const ttrigrams *index) { return index ? index->count : 0; }
+ttrigrams_unit ttrigrams_index_unit(const ttrigrams *index) { return index->unit; }
 
 unsigned char *ttrigrams_serialize(const ttrigrams *index, size_t *length) {
     if (!length) { return NULL; }
     *length = 0;
-    if (!index || index->count > UINT32_MAX || index->posting_count > UINT32_MAX ||
-        index->posting_count > (SIZE_MAX - 16) / 7) { return NULL; }
-    size_t size = 16 + index->posting_count * 7;
+    if (!index || index->count > UINT32_MAX || index->posting_count > UINT32_MAX) { return NULL; }
+    int byte = index->unit == TTRIGRAMS_BYTE;
+    size_t gram_size = byte ? BYTE_GRAM_SIZE : CODEPOINT_GRAM_SIZE;
+    size_t record_size = gram_size + U32_SIZE;
+    if (index->posting_count > (SIZE_MAX - HEADER_SIZE) / record_size) { return NULL; }
+    size_t size = HEADER_SIZE + index->posting_count * record_size;
     for (size_t i = 0; i < index->count; ++i) {
-        if (size > SIZE_MAX - 4 - index->documents[i].length) { return NULL; }
-        size += 4 + index->documents[i].length;
+        size_t doc_size = U32_SIZE + index->documents[i].length * (byte ? 1 : U32_SIZE);
+        if (size > SIZE_MAX - doc_size) { return NULL; }
+        size += doc_size;
     }
     unsigned char *bytes = malloc(size);
     if (!bytes) { return NULL; }
-    memcpy(bytes, snapshot_header, sizeof(snapshot_header));
-    write_u32(bytes + 8, (uint32_t)index->count);
-    write_u32(bytes + 12, (uint32_t)index->posting_count);
-    unsigned char *out = bytes + 16;
+    memcpy(bytes, snapshot_magic, sizeof(snapshot_magic));
+    bytes[6] = byte ? BYTE_FORMAT : CODEPOINT_FORMAT;
+    bytes[7] = 0;
+    write_be(bytes + 8, U32_SIZE, index->count);
+    write_be(bytes + 12, U32_SIZE, index->posting_count);
+    unsigned char *out = bytes + HEADER_SIZE;
     for (size_t i = 0; i < index->count; ++i) {
-        size_t text_length = index->documents[i].length;
-        write_u32(out, (uint32_t)text_length);
-        memcpy(out + 4, index->documents[i].text, text_length);
-        out += 4 + text_length;
+        const document *doc = &index->documents[i];
+        write_be(out, U32_SIZE, doc->length);
+        out += U32_SIZE;
+        if (byte) {
+            memcpy(out, doc->data, doc->length);
+            out += doc->length;
+        } else {
+            const int *scalars = doc->data;
+            for (size_t j = 0; j < doc->length; ++j, out += U32_SIZE) {
+                write_be(out, U32_SIZE, scalars[j]);
+            }
+        }
     }
-    for (size_t i = 0; i < index->posting_count; ++i) {
-        uint32_t gram = index->postings[i].gram;
-        out[0] = (unsigned char)(gram >> 16);
-        out[1] = (unsigned char)(gram >> 8);
-        out[2] = (unsigned char)gram;
-        write_u32(out + 3, (uint32_t)index->postings[i].document);
-        out += 7;
+    for (size_t i = 0; i < index->posting_count; ++i, out += record_size) {
+        write_be(out, gram_size, index->postings[i].gram);
+        write_be(out + gram_size, U32_SIZE, index->postings[i].document);
     }
     *length = size;
     return bytes;
 }
 
-ttrigrams *ttrigrams_load(const void *data, size_t length) {
-    const unsigned char *bytes = data;
-    if (!bytes || length < 16 || memcmp(bytes, snapshot_header, sizeof(snapshot_header))) { return NULL; }
-    size_t count = read_u32(bytes + 8), posting_count = read_u32(bytes + 12);
-    if (posting_count > (length - 16) / 7 || count > (length - 16 - posting_count * 7) / 4 ||
-        count > SIZE_MAX / sizeof(document) || posting_count > SIZE_MAX / sizeof(posting)) { return NULL; }
-    ttrigrams *index = calloc(1, sizeof(*index));
-    if (!index) { return NULL; }
-    index->documents = count ? calloc(count, sizeof(document)) : NULL;
-    if (count && !index->documents) { ttrigrams_destroy(index); return NULL; }
-    index->count = count;
-    size_t offset = 16, documents_end = length - posting_count * 7;
-    for (size_t i = 0; i < count; ++i) {
-        if (documents_end - offset < 4) { ttrigrams_destroy(index); return NULL; }
-        size_t text_length = read_u32(bytes + offset);
-        offset += 4;
-        if (text_length > TTRIGRAMS_MAX_TEXT_LENGTH || text_length > documents_end - offset ||
-            memchr(bytes + offset, 0, text_length)) { ttrigrams_destroy(index); return NULL; }
-        char *text = malloc(text_length + 1);
-        if (!text) { ttrigrams_destroy(index); return NULL; }
-        memcpy(text, bytes + offset, text_length);
-        text[text_length] = 0;
-        index->documents[i] = (document){text, text_length};
-        offset += text_length;
+/* Return the UTF-8 width of a non-NUL scalar, or zero for an invalid value. */
+static size_t scalar_width(uint32_t ch) {
+    if (!ch || ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff)) { return 0; }
+    if (ch <= 0x7f) { return 1; }
+    if (ch <= 0x7ff) { return 2; }
+    return ch <= 0xffff ? 3 : 4;
+}
+
+int ttrigrams_valid_codepoints(const int *text, size_t length, size_t byte_limit) {
+    for (size_t i = 0; i < length; ++i) {
+        size_t width = scalar_width((uint32_t)text[i]);
+        if (!width || width > byte_limit) { return 0; }
+        byte_limit -= width;
     }
-    if (offset != documents_end) { ttrigrams_destroy(index); return NULL; }
-    index->postings = posting_count ? malloc(posting_count * sizeof(posting)) : NULL;
-    if (posting_count && !index->postings) { ttrigrams_destroy(index); return NULL; }
-    index->posting_count = posting_count;
-    for (size_t i = 0; i < posting_count; ++i, offset += 7) {
-        posting value = {((uint32_t)bytes[offset] << 16) | ((uint32_t)bytes[offset + 1] << 8) |
-                         bytes[offset + 2], read_u32(bytes + offset + 3)};
-        if (value.document >= count || !bytes[offset] || !bytes[offset + 1] || !bytes[offset + 2] ||
-            (i && compare_postings(&index->postings[i - 1], &value) >= 0)) {
-            ttrigrams_destroy(index);
-            return NULL;
+    return 1;
+}
+
+static int valid_gram(ttrigrams_unit unit, uint64_t gram) {
+    unsigned bits = unit == TTRIGRAMS_BYTE ? BYTE_BITS : CODEPOINT_BITS;
+    uint32_t mask = (1u << bits) - 1;
+    for (int i = 0; i < 3; ++i, gram >>= bits) {
+        if (!scalar_width((uint32_t)gram & mask)) { return 0; }
+    }
+    return gram == 0;
+}
+
+/* V1 restores raw bytes. V2 restores the decoded scalars and their postings
+ * directly, so loading a code-point index never has to build it again. */
+ttrigrams *ttrigrams_load_index(const void *data, size_t length, int allow_codepoints) {
+    const unsigned char *bytes = data;
+    if (!bytes || length < HEADER_SIZE || memcmp(bytes, snapshot_magic, sizeof(snapshot_magic)) || bytes[7]) {
+        return NULL;
+    }
+    int byte = bytes[6] == BYTE_FORMAT;
+    if (!byte && (!allow_codepoints || bytes[6] != CODEPOINT_FORMAT)) { return NULL; }
+    ttrigrams_unit unit = byte ? TTRIGRAMS_BYTE : TTRIGRAMS_CODEPOINT;
+    size_t gram_size = byte ? BYTE_GRAM_SIZE : CODEPOINT_GRAM_SIZE;
+    size_t record_size = gram_size + U32_SIZE;
+    size_t count = (size_t)read_be(bytes + 8, U32_SIZE), posting_count = (size_t)read_be(bytes + 12, U32_SIZE);
+    if (posting_count > (length - HEADER_SIZE) / record_size || posting_count > SIZE_MAX / sizeof(posting)) {
+        return NULL;
+    }
+    size_t documents_end = length - posting_count * record_size;
+    if (count > (documents_end - HEADER_SIZE) / U32_SIZE) { return NULL; }
+    ttrigrams *index = new_index(unit, count);
+    if (!index) { return NULL; }
+    size_t offset = HEADER_SIZE;
+    for (size_t i = 0; i < count; ++i) {
+        if (documents_end - offset < U32_SIZE) { goto invalid; }
+        size_t units = (size_t)read_be(bytes + offset, U32_SIZE);
+        offset += U32_SIZE;
+        size_t width = byte ? 1 : U32_SIZE;
+        if (units > TTRIGRAMS_MAX_TEXT_LENGTH || units > (documents_end - offset) / width) { goto invalid; }
+        document *doc = &index->documents[i];
+        doc->length = units;
+        doc->data = calloc(units + 1, unit_size(unit));
+        if (!doc->data) { goto invalid; }
+        if (byte) {
+            if (memchr(bytes + offset, 0, units)) { goto invalid; }
+            memcpy(doc->data, bytes + offset, units);
+            offset += units;
+        } else {
+            int *scalars = doc->data;
+            size_t utf8_length = 0;
+            for (size_t j = 0; j < units; ++j, offset += U32_SIZE) {
+                uint32_t ch = (uint32_t)read_be(bytes + offset, U32_SIZE);
+                size_t n = scalar_width(ch);
+                utf8_length += n;
+                if (!n || utf8_length > TTRIGRAMS_MAX_TEXT_LENGTH) { goto invalid; }
+                scalars[j] = (int)ch;
+            }
         }
+    }
+    if (offset != documents_end) { goto invalid; }
+    index->postings = posting_count ? malloc(posting_count * sizeof(posting)) : NULL;
+    if (posting_count && !index->postings) { goto invalid; }
+    index->posting_count = posting_count;
+    for (size_t i = 0; i < posting_count; ++i, offset += record_size) {
+        posting value = {read_be(bytes + offset, gram_size), (size_t)read_be(bytes + offset + gram_size, U32_SIZE)};
+        if (value.document >= count || !valid_gram(unit, value.gram) ||
+            (i && compare_postings(&index->postings[i - 1], &value) >= 0)) { goto invalid; }
         index->postings[i] = value;
     }
     return index;
+invalid:
+    ttrigrams_destroy(index);
+    return NULL;
+}
+
+ttrigrams *ttrigrams_load(const void *data, size_t length) {
+    return ttrigrams_load_index(data, length, 0);
 }
 
 static unsigned short minimum(unsigned short a, unsigned short b) { return a < b ? a : b; }
 
-static int substring_distance(const char *text, size_t text_length, const char *query, size_t query_length) {
+static int substring_distance(ttrigrams_unit unit, const document *doc, ttrigrams_text query) {
     unsigned short previous[TTRIGRAMS_MAX_QUERY_LENGTH + 1];
     unsigned short current[TTRIGRAMS_MAX_QUERY_LENGTH + 1];
-    for (size_t i = 0; i <= query_length; ++i) { previous[i] = (unsigned short)i; }
-    int best = (int)query_length;
-    for (size_t i = 0; i < text_length; ++i) {
-        // A new match may start at any byte; text outside the window is free.
+    for (size_t i = 0; i <= query.length; ++i) { previous[i] = (unsigned short)i; }
+    int best = (int)query.length;
+    for (size_t i = 0; i < doc->length; ++i) {
+        uint32_t ch = unit_at(unit, doc->data, i);
         current[0] = 0;
-        for (size_t j = 1; j <= query_length; ++j) {
+        for (size_t j = 1; j <= query.length; ++j) {
             current[j] = minimum(minimum(current[j - 1] + 1, previous[j] + 1),
-                                 previous[j - 1] + (text[i] != query[j - 1]));
+                                 previous[j - 1] + (ch != unit_at(unit, query.data, j - 1)));
         }
-        if (current[query_length] < best) { best = current[query_length]; }
-        memcpy(previous, current, (query_length + 1) * sizeof(*previous));
+        if (current[query.length] < best) { best = current[query.length]; }
+        memcpy(previous, current, (query.length + 1) * sizeof(*previous));
     }
     return best;
 }
 
-int ttrigrams_search(const ttrigrams *index, const char *query, int max_distance,
-                     ttrigrams_visitor visitor, void *context) {
-    size_t length = bounded_length(query, TTRIGRAMS_MAX_QUERY_LENGTH);
-    if (!index || !visitor || !length || length == SIZE_MAX || max_distance < 0 || max_distance > 2) {
-        return -1;
+static int contains(ttrigrams_unit unit, const document *doc, ttrigrams_text query) {
+    if (unit == TTRIGRAMS_BYTE) { return strstr(doc->data, query.data) != NULL; }
+    const int *scalars = doc->data;
+    for (size_t i = 0; i + query.length <= doc->length; ++i) {
+        if (!memcmp(scalars + i, query.data, query.length * sizeof(int))) { return 1; }
     }
-    uint32_t grams[TTRIGRAMS_MAX_QUERY_LENGTH];
-    size_t total = unique_grams(query, length, grams);
+    return 0;
+}
+
+int ttrigrams_find(const ttrigrams *index, ttrigrams_text query, int max_distance,
+                   ttrigrams_visitor visitor, void *context) {
+    if (!index || !visitor || !query.data || !query.length || query.length > TTRIGRAMS_MAX_QUERY_LENGTH ||
+        max_distance < 0 || max_distance > 2) { return -1; }
+    uint64_t grams[TTRIGRAMS_MAX_QUERY_LENGTH];
+    size_t total = unique_grams(index->unit, query.data, query.length, grams);
     size_t *shared = index->count ? calloc(index->count, sizeof(size_t)) : NULL;
     if (index->count && !shared) { return -1; }
     for (size_t i = 0; i < total; ++i) {
@@ -226,10 +337,11 @@ int ttrigrams_search(const ttrigrams *index, const char *query, int max_distance
     int status = 0;
     for (size_t i = 0; i < index->count; ++i) {
         if (total && !shared[i]) { continue; }
+        const document *doc = &index->documents[i];
         int distance = 0;
-        if (!strstr(index->documents[i].text, query)) {
+        if (!contains(index->unit, doc, query)) {
             if (!total || !max_distance) { continue; }
-            distance = substring_distance(index->documents[i].text, index->documents[i].length, query, length);
+            distance = substring_distance(index->unit, doc, query);
             if (distance > max_distance) { continue; }
         }
         ttrigrams_match match = {i, distance, shared[i], total};
@@ -238,4 +350,12 @@ int ttrigrams_search(const ttrigrams *index, const char *query, int max_distance
     }
     free(shared);
     return status;
+}
+
+int ttrigrams_search(const ttrigrams *index, const char *query, int max_distance,
+                     ttrigrams_visitor visitor, void *context) {
+    if (!index || index->unit != TTRIGRAMS_BYTE) { return -1; }
+    size_t length = bounded_length(query, TTRIGRAMS_MAX_QUERY_LENGTH);
+    ttrigrams_text text = {query, length};
+    return ttrigrams_find(index, text, max_distance, visitor, context);
 }

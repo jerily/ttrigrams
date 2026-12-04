@@ -3,10 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include "ttrigrams.h"
+#include "ttrigramsInt.h"
 
 #if TCL_MAJOR_VERSION < 9
 typedef int Tcl_Size;
+#define Tcl_CreateObjCommand2 Tcl_CreateObjCommand
 #endif
 
 static int error(Tcl_Interp *interp, const char *message) {
@@ -42,6 +43,42 @@ static int append_match(const ttrigrams_match *match, void *context) {
     return Tcl_ListObjAppendElement(NULL, context, Tcl_NewListObj(8, fields));
 }
 
+#if TCL_MAJOR_VERSION >= 9
+static int get_unit(Tcl_Interp *interp, Tcl_Obj *const pair[], ttrigrams_unit *unit) {
+    static const char *const options[] = {"-unit", "--unit", NULL};
+    static const char *const units[] = {"byte", "codepoint", NULL};
+    int option, selected;
+    if (Tcl_GetIndexFromObj(interp, pair[0], options, "option", TCL_EXACT, &option) != TCL_OK ||
+        Tcl_GetIndexFromObj(interp, pair[1], units, "unit", TCL_EXACT, &selected) != TCL_OK) {
+        return TCL_ERROR;
+    }
+    *unit = (ttrigrams_unit)selected;
+    return TCL_OK;
+}
+#endif
+
+static int get_view(Tcl_Interp *interp, Tcl_Obj *obj, Tcl_Size limit, int allow_empty,
+                    ttrigrams_unit unit, ttrigrams_text *view) {
+#if TCL_MAJOR_VERSION >= 9
+    if (unit == TTRIGRAMS_CODEPOINT) {
+        Tcl_Size length;
+        const int *scalars = Tcl_GetUnicodeFromObj(obj, &length);
+        if ((!allow_empty && !length) || length > limit ||
+            !ttrigrams_valid_codepoints(scalars, (size_t)length, (size_t)limit)) {
+            return error(interp, "invalid Unicode scalar or string length");
+        }
+        *view = (ttrigrams_text){scalars, (size_t)length};
+        return TCL_OK;
+    }
+#else
+    (void)unit;
+#endif
+    const char *bytes = get_text(interp, obj, limit, allow_empty);
+    if (!bytes) { return TCL_ERROR; }
+    *view = (ttrigrams_text){bytes, strlen(bytes)};
+    return TCL_OK;
+}
+
 static int index_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
     static const char *operations[] = {"search", "destroy", "serialize", "count", NULL};
     enum {SEARCH, DESTROY, SERIALIZE, COUNT};
@@ -72,18 +109,29 @@ static int index_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj 
         if (objc != 2) { Tcl_WrongNumArgs(interp, 2, objv, NULL); return TCL_ERROR; }
         return Tcl_DeleteCommand(interp, Tcl_GetString(objv[0]));
     }
+    const char *search_args = "query ?max_distance?";
+    ttrigrams_unit unit = ttrigrams_index_unit(data);
+#if TCL_MAJOR_VERSION >= 9
+    search_args = "query ?max_distance? ?-unit byte|codepoint?";
+    if (objc == 5 || objc == 6) {
+        ttrigrams_unit requested;
+        if (get_unit(interp, objv + objc - 2, &requested) != TCL_OK) { return TCL_ERROR; }
+        if (requested != unit) { return error(interp, "search unit must match the index unit"); }
+        objc -= 2;
+    }
+#endif
     if (objc != 3 && objc != 4) {
-        Tcl_WrongNumArgs(interp, 2, objv, "query ?max_distance?");
+        Tcl_WrongNumArgs(interp, 2, objv, search_args);
         return TCL_ERROR;
     }
-    const char *query = get_text(interp, objv[2], TTRIGRAMS_MAX_QUERY_LENGTH, 0);
-    if (!query) { return TCL_ERROR; }
+    ttrigrams_text query;
+    if (get_view(interp, objv[2], TTRIGRAMS_MAX_QUERY_LENGTH, 0, unit, &query) != TCL_OK) { return TCL_ERROR; }
     int distance = 2;
     if (objc == 4 && Tcl_GetIntFromObj(interp, objv[3], &distance) != TCL_OK) { return TCL_ERROR; }
     if (distance < 0 || distance > 2) { return error(interp, "max_distance must be 0, 1 or 2"); }
     Tcl_Obj *matches = Tcl_NewListObj(0, NULL);
     Tcl_IncrRefCount(matches);
-    int status = ttrigrams_search(data, query, distance, append_match, matches);
+    int status = ttrigrams_find(data, query, distance, append_match, matches);
     if (!status) { Tcl_SetObjResult(interp, matches); }
     Tcl_DecrRefCount(matches);
     return status ? error(interp, "trigram search failed") : TCL_OK;
@@ -91,25 +139,40 @@ static int index_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj 
 
 static int create_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *const objv[]) {
     (void)data;
-    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, "command_name texts"); return TCL_ERROR; }
-    const char *name = get_text(interp, objv[1], 255, 0);
+    ttrigrams_unit unit = TTRIGRAMS_BYTE;
+    const char *args = "command_name texts";
+    int name_arg = 1;
+#if TCL_MAJOR_VERSION >= 9
+    args = "?-unit byte|codepoint? command_name texts";
+    if (objc == 5) {
+        const char *first = Tcl_GetString(objv[1]);
+        int leading = !strcmp(first, "-unit") || !strcmp(first, "--unit");
+        if (get_unit(interp, objv + (leading ? 1 : 3), &unit) != TCL_OK) { return TCL_ERROR; }
+        name_arg = leading ? 3 : 1;
+        objc -= 2;
+    }
+#endif
+    if (objc != 3) { Tcl_WrongNumArgs(interp, 1, objv, args); return TCL_ERROR; }
+    const char *name = get_text(interp, objv[name_arg], 255, 0);
     if (!name) { return TCL_ERROR; }
     Tcl_CmdInfo info;
     if (Tcl_GetCommandInfo(interp, name, &info)) { return error(interp, "command already exists"); }
     Tcl_Size count;
     Tcl_Obj **objects;
-    if (Tcl_ListObjGetElements(interp, objv[2], &count, &objects) != TCL_OK) { return TCL_ERROR; }
-    if ((size_t)count > SIZE_MAX / sizeof(char *)) { return error(interp, "too many documents"); }
-    const char **texts = count ? malloc((size_t)count * sizeof(char *)) : NULL;
+    if (Tcl_ListObjGetElements(interp, objv[name_arg + 1], &count, &objects) != TCL_OK) { return TCL_ERROR; }
+    if ((size_t)count > SIZE_MAX / sizeof(ttrigrams_text)) { return error(interp, "too many documents"); }
+    ttrigrams_text *texts = count ? malloc((size_t)count * sizeof(*texts)) : NULL;
     if (count && !texts) { return error(interp, "cannot allocate document list"); }
     for (Tcl_Size i = 0; i < count; ++i) {
-        texts[i] = get_text(interp, objects[i], TTRIGRAMS_MAX_TEXT_LENGTH, 1);
-        if (!texts[i]) { free(texts); return TCL_ERROR; }
+        if (get_view(interp, objects[i], TTRIGRAMS_MAX_TEXT_LENGTH, 1, unit, &texts[i]) != TCL_OK) {
+            free(texts);
+            return TCL_ERROR;
+        }
     }
-    ttrigrams *index = ttrigrams_create(texts, (size_t)count);
+    ttrigrams *index = ttrigrams_build(unit, texts, (size_t)count);
     free(texts);
     if (!index) { return error(interp, "cannot allocate trigram index"); }
-    Tcl_Command command = Tcl_CreateObjCommand(interp, name, index_command, index, delete_index);
+    Tcl_Command command = Tcl_CreateObjCommand2(interp, name, index_command, index, delete_index);
     if (!command) { ttrigrams_destroy(index); return TCL_ERROR; }
     Tcl_Obj *full_name = Tcl_NewObj();
     Tcl_GetCommandFullName(interp, command, full_name);
@@ -126,9 +189,9 @@ static int load_command(void *data, Tcl_Interp *interp, Tcl_Size objc, Tcl_Obj *
     if (Tcl_GetCommandInfo(interp, name, &info)) { return error(interp, "command already exists"); }
     Tcl_Size length;
     const unsigned char *bytes = Tcl_GetByteArrayFromObj(objv[2], &length);
-    ttrigrams *index = ttrigrams_load(bytes, (size_t)length);
+    ttrigrams *index = ttrigrams_load_index(bytes, (size_t)length, TCL_MAJOR_VERSION >= 9);
     if (!index) { return error(interp, "invalid index snapshot or allocation failure"); }
-    Tcl_Command command = Tcl_CreateObjCommand(interp, name, index_command, index, delete_index);
+    Tcl_Command command = Tcl_CreateObjCommand2(interp, name, index_command, index, delete_index);
     if (!command) { ttrigrams_destroy(index); return TCL_ERROR; }
     Tcl_Obj *full_name = Tcl_NewObj();
     Tcl_GetCommandFullName(interp, command, full_name);
@@ -144,7 +207,7 @@ DLLEXPORT int Ttrigrams_Init(Tcl_Interp *interp) {
 #endif
     if (!Tcl_FindNamespace(interp, "::ttrigrams", NULL, 0) &&
         !Tcl_CreateNamespace(interp, "::ttrigrams", NULL, NULL)) { return TCL_ERROR; }
-    Tcl_CreateObjCommand(interp, "::ttrigrams::create", create_command, NULL, NULL);
-    Tcl_CreateObjCommand(interp, "::ttrigrams::load", load_command, NULL, NULL);
+    Tcl_CreateObjCommand2(interp, "::ttrigrams::create", create_command, NULL, NULL);
+    Tcl_CreateObjCommand2(interp, "::ttrigrams::load", load_command, NULL, NULL);
     return Tcl_PkgProvide(interp, "ttrigrams", TTRIGRAMS_VERSION);
 }

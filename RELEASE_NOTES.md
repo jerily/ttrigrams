@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.3.0
+
+- Tcl 9 adds `create -unit codepoint` to build Unicode trigram postings once. Search inherits the index unit.
+- Byte indexes keep the v1 format. Code-point indexes save decoded documents and postings in v2.
+
 ## 0.2.0 — 2026-11-07
 
 - Add portable binary snapshots and direct C/Tcl loading of built indexes.
